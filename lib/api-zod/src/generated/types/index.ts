@@ -6,4 +6,15 @@
  * OpenAPI spec version: 0.1.0
  */
 
+export * from "./cookiesStatusResponse";
+export * from "./errorResponse";
 export * from "./healthStatus";
+export * from "./jobStatusResponse";
+export * from "./jobStatusResponseStatus";
+export * from "./processVideoRequest";
+export * from "./processVideoRequestTranslationEngine";
+export * from "./processVideoResponse";
+export * from "./saveCookiesRequest";
+export * from "./successResponse";
+export * from "./ttsModelsResponse";
+export * from "./ttsVoice";
