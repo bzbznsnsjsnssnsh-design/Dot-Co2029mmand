@@ -1,6 +1,6 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { mkdtemp, unlink, readFile } from "fs/promises";
+import { mkdtemp, unlink, readFile, copyFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { existsSync } from "fs";
@@ -24,6 +24,10 @@ for (const p of [venvBinPath, pythonLibsPath]) {
 }
 
 const SEGMENT_DURATION = 60;
+
+// ── Smart Speed Constants ──────────────────────────────────────────────────
+const MIN_ATEMPO = 1.0;
+const MAX_ATEMPO = 1.7;
 
 const audioJobMap = new Map<string, string>();
 const lastTranslationByUrl = new Map<string, string>();
@@ -58,6 +62,21 @@ async function getAudioDuration(filePath: string): Promise<number> {
   } catch {
     return SEGMENT_DURATION;
   }
+}
+
+/**
+ * Apply ffmpeg atempo filter to change audio speed.
+ * atempo supports 0.5–100 directly; we only use 1.0–1.7 so no chaining needed.
+ */
+async function applyAtempo(inputPath: string, outputPath: string, speed: number): Promise<void> {
+  await execFileAsync("ffmpeg", [
+    "-i", inputPath,
+    "-filter:a", `atempo=${speed.toFixed(4)}`,
+    "-ar", "22050",
+    "-q:a", "2",
+    "-y",
+    outputPath,
+  ], { timeout: 60_000 });
 }
 
 function cleanYouTubeUrl(url: string): string {
@@ -257,6 +276,7 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
   const { jobId, videoUrl, startTime, voice, forceAudioExtraction = false } = options;
 
   let audioInputPath = "";
+  let naturalPath = "";
   let audioOutputPath = "";
 
   try {
@@ -266,6 +286,7 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
     const tmpDir = await mkdtemp(join(tmpdir(), "vt-"));
     audioInputPath = join(tmpDir, `${jobId}-input.mp3`);
+    naturalPath    = join(tmpDir, `${jobId}-natural.mp3`);
     audioOutputPath = join(tmpDir, `${jobId}-output.mp3`);
 
     updateJob(jobId, { status: "processing", progress: "⬇️ تنزيل الصوت من يوتيوب..." });
@@ -314,31 +335,64 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
     if (!translation.trim()) throw new Error("فشلت الترجمة: نتيجة فارغة");
 
-    // ── Step 3: Text-to-Speech at natural rate ─────────────────────────────
-    // No speed pre-adjustment — the frontend will auto-sync using audio.duration / SEGMENT
+    // ── Step 3: TTS at natural rate ────────────────────────────────────────
 
     updateJob(jobId, { translation, progress: "🔊 توليد الصوت العربي..." });
-    logger.info({ jobId }, "Generating Arabic TTS at natural rate");
+    logger.info({ jobId }, "Generating TTS at natural rate");
 
-    await synthesizeEdgeTTS(translation, voice, 1.0, audioOutputPath);
+    await synthesizeEdgeTTS(translation, voice, 1.0, naturalPath);
 
-    if (!existsSync(audioOutputPath)) {
+    if (!existsSync(naturalPath)) {
       throw new Error("فشل توليد الصوت");
     }
 
-    // Measure actual TTS duration and return it so frontend can sync
-    const ttsDuration = await getAudioDuration(audioOutputPath);
+    // ── Step 4: Smart speed calculation ───────────────────────────────────
+    //
+    //   required_speed = naturalDuration / SEGMENT_DURATION
+    //   Case A (≤ MAX_ATEMPO): ttsSpeed = required_speed, videoSlowdown = 1.0
+    //   Case B (> MAX_ATEMPO): ttsSpeed = MAX_ATEMPO, videoSlowdown = required_speed / MAX_ATEMPO
+    //
+    //   Frontend formula:
+    //     audio.playbackRate = 1.0
+    //     video_rate = SEGMENT_DURATION / audio.duration   (always keeps A/V in sync)
+
+    const naturalDuration = await getAudioDuration(naturalPath);
+    const requiredSpeed   = naturalDuration / SEGMENT_DURATION;
+    const ttsSpeed        = Math.min(Math.max(requiredSpeed, MIN_ATEMPO), MAX_ATEMPO);
+    const videoSlowdown   = requiredSpeed > MAX_ATEMPO ? requiredSpeed / MAX_ATEMPO : 1.0;
+
+    logger.info(
+      { jobId, naturalDuration, requiredSpeed: requiredSpeed.toFixed(3), ttsSpeed: ttsSpeed.toFixed(3), videoSlowdown: videoSlowdown.toFixed(3) },
+      "Smart speed calculated"
+    );
+
+    updateJob(jobId, { progress: "⚙️ تطبيق سرعة النطق الذكية..." });
+
+    // ── Step 5: Apply atempo via ffmpeg ────────────────────────────────────
+
+    if (ttsSpeed > 1.02) {
+      // Speed up TTS audio; atempo=1.0–1.7 is safe without chaining
+      await applyAtempo(naturalPath, audioOutputPath, ttsSpeed);
+    } else {
+      // TTS already fits within or under the segment — just copy
+      await copyFile(naturalPath, audioOutputPath);
+    }
+
+    if (!existsSync(audioOutputPath)) {
+      throw new Error("فشل معالجة الصوت");
+    }
 
     audioJobMap.set(jobId, audioOutputPath);
     updateJob(jobId, {
       status: "completed",
       progress: "✅ اكتمل! جاهز للتشغيل",
-      // suggestedRate is now used by frontend as: audio.duration / SEGMENT (auto-measured)
-      // We pass ttsDuration so the status response has it for debugging
-      suggestedRate: ttsDuration / SEGMENT_DURATION,
-      videoSlowdown: 1.0,
+      suggestedRate: ttsSpeed,
+      videoSlowdown,
     });
-    logger.info({ jobId, ttsDuration, segment: SEGMENT_DURATION }, "Processing complete");
+    logger.info(
+      { jobId, ttsSpeed: ttsSpeed.toFixed(3), videoSlowdown: videoSlowdown.toFixed(3) },
+      "Processing complete"
+    );
 
   } catch (err: any) {
     const msg = err?.message || "خطأ غير معروف";
@@ -349,8 +403,9 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
       error: msg,
     });
   } finally {
-    try {
-      if (audioInputPath && existsSync(audioInputPath)) await unlink(audioInputPath);
-    } catch { /* ignore */ }
+    // Clean up temp input files (keep output — served to client)
+    for (const p of [audioInputPath, naturalPath]) {
+      try { if (p && existsSync(p)) await unlink(p); } catch { /* ignore */ }
+    }
   }
 }

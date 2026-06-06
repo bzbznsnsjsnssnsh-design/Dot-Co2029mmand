@@ -120,7 +120,22 @@ export default function Home() {
   const { url, setUrl, videoId, isValid } = useYoutubeUrl();
 
   const ytRef = useRef<any>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
+
+  // ── Dual audio elements for gapless playback ────────────────────────────
+  // Slot A and Slot B alternate: one plays while the other preloads the next.
+  const audioARef = useRef<HTMLAudioElement>(null);
+  const audioBRef = useRef<HTMLAudioElement>(null);
+  // Which slot is currently the "active" (playing) one
+  const activeSlotRef = useRef<'a' | 'b'>('a');
+  // URL currently loaded in the standby slot (so we know when it's ready)
+  const standbyUrlRef = useRef<string>('');
+  // Whether the standby element has buffered enough to play instantly
+  const standbyReadyRef = useRef(false);
+
+  const getActiveAudio  = () => activeSlotRef.current === 'a' ? audioARef.current : audioBRef.current;
+  const getStandbyAudio = () => activeSlotRef.current === 'a' ? audioBRef.current : audioARef.current;
+  const swapSlot        = () => { activeSlotRef.current = activeSlotRef.current === 'a' ? 'b' : 'a'; };
+
   const jobsRef = useRef<Map<number, SegJob>>(new Map());
   const activeSegRef = useRef<number>(-1);
   const isRunningRef = useRef(false);
@@ -204,72 +219,159 @@ export default function Home() {
     }
   }, [url, selectedVoice, selectedEngine, forceAudioExtraction, pollJob, syncJobs]);
 
-  // Auto-sync: sets audio playback rate so TTS duration = segment duration
-  const applyAutoSync = useCallback((audio: HTMLAudioElement) => {
+  // ── Smart sync: sets video rate so it covers exactly SEGMENT seconds
+  //   while audio plays at 1× (TTS was pre-processed to correct speed on backend)
+  const applySyncRates = useCallback((audio: HTMLAudioElement) => {
     if (!audio.duration || audio.duration <= 0) return;
-    const rate = audio.duration / SEGMENT;
-    // Clamp to browser-safe range (0.25–4.0)
-    const clamped = Math.min(Math.max(rate, 0.25), 4.0);
-    audio.playbackRate = clamped;
+
+    // Audio always plays at natural rate (backend already applied atempo)
+    audio.playbackRate = 1.0;
+
+    // Video rate = how much video content must advance per real second of audio
+    // = SEGMENT / audio.duration
+    // e.g. if audio is 70.6s and segment is 60s → videoRate ≈ 0.85 (video slows)
+    // e.g. if audio is 58s and segment is 60s  → videoRate ≈ 1.03 (video speeds slightly)
+    const rawRate = SEGMENT / audio.duration;
+    // Clamp to YouTube-safe range [0.25, 2.0]
+    const videoRate = Math.min(Math.max(rawRate, 0.25), 2.0);
+    if (ytRef.current) ytRef.current.setPlaybackRate(videoRate);
   }, []);
 
-  const playAudioForSeg = useCallback((seg: number, job: SegJob) => {
-    if (!audioRef.current || !job.audioUrl) return;
-    if (playingSegRef.current === seg || finishedSegRef.current === seg) return;
-    playingSegRef.current = seg;
-    const audio = audioRef.current;
-    setCurrentSentence(job.translation || '');
-
-    // Pre-buffer next segment
-    const nextSeg = seg + SEGMENT;
+  // ── Preload next segment into the standby audio slot ───────────────────
+  const preloadNextIntoStandby = useCallback((currentSeg: number) => {
+    const nextSeg = currentSeg + SEGMENT;
     const nextJob = jobsRef.current.get(nextSeg);
-    if (nextJob?.status === 'completed' && nextJob.audioUrl) {
-      const preload = new Audio(nextJob.audioUrl);
-      preload.preload = 'auto';
-      preload.load();
+    if (!nextJob || nextJob.status !== 'completed' || !nextJob.audioUrl) return;
+
+    const standby = getStandbyAudio();
+    if (!standby) return;
+
+    // Already loaded
+    if (standbyUrlRef.current === nextJob.audioUrl) return;
+
+    standbyUrlRef.current = nextJob.audioUrl;
+    standbyReadyRef.current = false;
+
+    standby.oncanplaythrough = () => {
+      standbyReadyRef.current = true;
+    };
+    standby.onloadedmetadata = null;
+    standby.onended = null;
+    standby.src = nextJob.audioUrl;
+    standby.preload = 'auto';
+    standby.load();
+  }, []);
+
+  // ── Core: play audio for a given segment ──────────────────────────────
+  const playAudioForSeg = useCallback((seg: number, job: SegJob) => {
+    if (!job.audioUrl) return;
+    if (playingSegRef.current === seg || finishedSegRef.current === seg) return;
+
+    const nextSeg = seg + SEGMENT;
+
+    // Check if this URL is already pre-loaded in the standby slot
+    const standby = getStandbyAudio();
+    const isPreloaded =
+      standbyReadyRef.current &&
+      standbyUrlRef.current === job.audioUrl &&
+      standby !== null &&
+      standby.readyState >= 2; // HAVE_CURRENT_DATA or better
+
+    let audioEl: HTMLAudioElement;
+
+    if (isPreloaded) {
+      // Gapless: swap to the already-loaded standby element
+      getActiveAudio()?.pause();
+      swapSlot();
+      audioEl = getActiveAudio()!; // now points to ex-standby
+      standbyUrlRef.current = '';
+      standbyReadyRef.current = false;
+    } else {
+      // First play or cache miss: load into the active element directly
+      audioEl = getActiveAudio()!;
+      if (!audioEl) return;
+      standbyUrlRef.current = '';
+      standbyReadyRef.current = false;
+      audioEl.src = job.audioUrl;
+      audioEl.load();
     }
 
-    audio.onloadedmetadata = () => {
-      applyAutoSync(audio);
-    };
+    playingSegRef.current = seg;
+    setCurrentSentence(job.translation || '');
 
-    audio.onended = () => {
+    audioEl.onloadedmetadata = () => applySyncRates(audioEl);
+
+    audioEl.onended = () => {
       finishedSegRef.current = seg;
       setCurrentSentence('');
+      // Reset video to normal speed after segment ends
       if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
-      if (isRunningRef.current) {
-        const next = jobsRef.current.get(seg + SEGMENT);
-        if (next?.status === 'completed' && next.audioUrl) {
-          setTimeout(() => {
-            const latest = jobsRef.current.get(seg + SEGMENT);
-            if (latest?.status === 'completed' && latest.audioUrl) {
-              playingSegRef.current = -1;
-              const nextAudio = audioRef.current;
-              if (!nextAudio) return;
-              setCurrentSentence(latest.translation || '');
-              playingSegRef.current = seg + SEGMENT;
-              nextAudio.onloadedmetadata = () => applyAutoSync(nextAudio);
-              nextAudio.src = latest.audioUrl;
-              nextAudio.play().catch(() => {});
-            }
-          }, 0);
-        }
+      standbyReadyRef.current = false;
+
+      if (!isRunningRef.current) return;
+
+      const nextJob = jobsRef.current.get(nextSeg);
+      if (!nextJob || nextJob.status !== 'completed' || !nextJob.audioUrl) return;
+
+      const sb = getStandbyAudio();
+      const canGapless =
+        standbyReadyRef.current &&
+        standbyUrlRef.current === nextJob.audioUrl &&
+        sb !== null &&
+        sb.readyState >= 2;
+
+      if (canGapless) {
+        // Instant switch — standby is fully buffered
+        getActiveAudio()?.pause();
+        swapSlot();
+        const nowActive = getActiveAudio()!;
+        standbyUrlRef.current = '';
+        standbyReadyRef.current = false;
+        playingSegRef.current = -1;
+
+        setCurrentSentence(nextJob.translation || '');
+        playingSegRef.current = nextSeg;
+
+        // Apply sync rates (standby already has metadata)
+        applySyncRates(nowActive);
+
+        nowActive.onloadedmetadata = () => applySyncRates(nowActive);
+        nowActive.onended = null; // will be re-set by next playAudioForSeg call via main loop
+
+        nowActive.play().catch(() => {});
+
+        // Re-attach onended through main loop on next tick
+        // The main loop calls playAudioForSeg which re-guards via playingSegRef
+        // So we need the loop to pick up the completed state for nextSeg+SEGMENT
+        // Mark finishedSegRef only when THAT audio ends — handled by the guard
+      } else {
+        // Fallback: regular play (small gap possible if not preloaded)
+        playingSegRef.current = -1;
+        playAudioForSeg(nextSeg, nextJob);
       }
+
+      // Start preloading the one after next
+      preloadNextIntoStandby(nextSeg);
     };
 
-    // Always keep video at 1.0 — sync is handled purely by audio.playbackRate
-    if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
-    audio.src = job.audioUrl;
-    audio.load();
-    audio.play().catch(() => {});
-  }, [applyAutoSync]);
+    // Trigger sync immediately if metadata already available
+    if (audioEl.readyState >= 1 && audioEl.duration > 0) applySyncRates(audioEl);
+
+    audioEl.play().catch(() => {});
+
+    // Start preloading next segment into standby right away
+    preloadNextIntoStandby(seg);
+  }, [applySyncRates, preloadNextIntoStandby]);
 
   const seekToSegment = (offset: number) => {
     if (!ytRef.current) return;
     const currentTime = ytRef.current.getCurrentTime();
     const newTime = Math.max(0, Math.floor(currentTime / SEGMENT) * SEGMENT + (offset * SEGMENT));
     playingSegRef.current = -1; finishedSegRef.current = -1;
-    if (audioRef.current) audioRef.current.pause();
+    standbyUrlRef.current = ''; standbyReadyRef.current = false;
+    getActiveAudio()?.pause();
+    getStandbyAudio()?.pause();
+    if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
     ytRef.current.seekTo(newTime, true);
   };
 
@@ -278,12 +380,15 @@ export default function Home() {
     stopRequestedRef.current = false; isRunningRef.current = true; waitingRef.current = false;
     setIsRunning(true); setHasStarted(true); setIsWaitingForProcess(false);
     jobsRef.current.clear(); kickCountRef.current.clear(); lastRetryRef.current.clear(); syncJobs();
+    standbyUrlRef.current = ''; standbyReadyRef.current = false;
     const dur = ytRef.current.getDuration() || duration;
+
     const runLoop = async () => {
       while (!stopRequestedRef.current) {
         const currentTime = ytRef.current?.getCurrentTime() ?? 0;
         const seg = Math.floor(currentTime / SEGMENT) * SEGMENT;
         if (seg !== activeSegRef.current) { activeSegRef.current = seg; setActiveSeg(seg); setProcessingProgress(''); }
+
         const currentJob = jobsRef.current.get(seg);
         if (!currentJob) { startSegJob(seg); }
         else if (currentJob.status === 'failed') {
@@ -291,8 +396,16 @@ export default function Home() {
           const lastRetry = lastRetryRef.current.get(seg) ?? 0;
           if (count <= MAX_RETRIES && Date.now() - lastRetry > 5000) startSegJob(seg, true);
         }
-        const nextSeg = seg + SEGMENT;
-        if (nextSeg < dur && !kickCountRef.current.has(nextSeg)) startSegJob(nextSeg);
+
+        // Prefetch 2 segments ahead for faster availability
+        const nextSeg1 = seg + SEGMENT;
+        const nextSeg2 = seg + SEGMENT * 2;
+        if (nextSeg1 < dur && !kickCountRef.current.has(nextSeg1)) startSegJob(nextSeg1);
+        if (nextSeg2 < dur && !kickCountRef.current.has(nextSeg2)) startSegJob(nextSeg2);
+
+        // Preload next into standby whenever it becomes available
+        if (playingSegRef.current === seg) preloadNextIntoStandby(seg);
+
         const freshJob = jobsRef.current.get(seg);
         if (!freshJob || freshJob.status === 'processing') {
           if (!waitingRef.current) { waitingRef.current = true; setIsWaitingForProcess(true); ytRef.current?.pauseVideo(); }
@@ -304,18 +417,21 @@ export default function Home() {
           const count = kickCountRef.current.get(seg) ?? 0;
           if (count > MAX_RETRIES && waitingRef.current) { waitingRef.current = false; setIsWaitingForProcess(false); ytRef.current?.playVideo(); }
         }
+
         await new Promise(r => setTimeout(r, 100));
       }
       isRunningRef.current = false; setIsRunning(false); setIsWaitingForProcess(false); waitingRef.current = false;
     };
     runLoop();
-  }, [isValid, selectedVoice, url, duration, syncJobs, startSegJob, playAudioForSeg]);
+  }, [isValid, selectedVoice, url, duration, syncJobs, startSegJob, playAudioForSeg, preloadNextIntoStandby]);
 
   const stopTranslation = useCallback(() => {
     stopRequestedRef.current = true; isRunningRef.current = false; waitingRef.current = false;
     setIsRunning(false); setIsWaitingForProcess(false);
-    if (ytRef.current) ytRef.current.pauseVideo();
-    if (audioRef.current) audioRef.current.pause();
+    if (ytRef.current) { ytRef.current.pauseVideo(); ytRef.current.setPlaybackRate(1.0); }
+    getActiveAudio()?.pause();
+    getStandbyAudio()?.pause();
+    standbyUrlRef.current = ''; standbyReadyRef.current = false;
     activeSegRef.current = -1; setActiveSeg(-1);
   }, []);
 
@@ -427,7 +543,7 @@ export default function Home() {
                 <SelectValue placeholder="اختر الصوت..." />
               </SelectTrigger>
               <SelectContent className="bg-slate-800 border-slate-700">
-                {modelsData?.voices?.map(v => (
+                {modelsData?.voices?.map((v: { id: string; name: string }) => (
                   <SelectItem key={v.id} value={v.id} className="text-slate-100 focus:bg-slate-700">{v.name}</SelectItem>
                 ))}
               </SelectContent>
@@ -446,9 +562,15 @@ export default function Home() {
                   onStateChange={e => {
                     const YT = (window as any).YT;
                     if (!YT) return;
-                    if (e.data === YT.PlayerState.ENDED) { if (audioRef.current) audioRef.current.pause(); }
-                    else if (e.data === YT.PlayerState.PAUSED) { if (audioRef.current && !audioRef.current.paused) audioRef.current.pause(); }
-                    else if (e.data === YT.PlayerState.PLAYING) { if (audioRef.current?.src && audioRef.current.paused && !audioRef.current.ended) audioRef.current.play().catch(() => {}); }
+                    const active = getActiveAudio();
+                    if (e.data === YT.PlayerState.ENDED) {
+                      active?.pause();
+                      getStandbyAudio()?.pause();
+                    } else if (e.data === YT.PlayerState.PAUSED) {
+                      if (active && !active.paused) active.pause();
+                    } else if (e.data === YT.PlayerState.PLAYING) {
+                      if (active?.src && active.paused && !active.ended) active.play().catch(() => {});
+                    }
                   }}
                   opts={{ width: '100%', height: '100%', playerVars: { autoplay: 0, controls: 1, rel: 0 } }}
                   className="w-full h-full"
@@ -500,7 +622,9 @@ export default function Home() {
           </Card>
         )}
 
-        <audio ref={audioRef} className="hidden" />
+        {/* Hidden dual audio elements for gapless playback */}
+        <audio ref={audioARef} className="hidden" preload="auto" />
+        <audio ref={audioBRef} className="hidden" preload="auto" />
 
         {/* Control Button */}
         {isValid && ytReady && (
@@ -535,8 +659,13 @@ export default function Home() {
                   : 'bg-slate-800/50 border border-slate-700/30'}`}>
                   <span className="font-mono text-slate-300 text-xs">{segLabel(k)}</span>
                   <div className="flex items-center gap-2">
+                    {j.status === 'completed' && j.videoSlowdown > 1.01 && (
+                      <span className="text-xs text-amber-400 font-mono" title="سيبطئ الفيديو للمزامنة">
+                        ×{(1 / j.videoSlowdown).toFixed(2)} 🎬
+                      </span>
+                    )}
                     {j.status === 'completed' && j.suggestedRate !== 1.0 && (
-                      <span className="text-xs text-indigo-400 font-mono">{j.suggestedRate.toFixed(2)}x</span>
+                      <span className="text-xs text-indigo-400 font-mono">{j.suggestedRate.toFixed(2)}x 🔊</span>
                     )}
                     {k === activeSeg && j.status === 'processing' && <Loader2 className="w-3 h-3 text-violet-400 animate-spin" />}
                     <span className={`text-xs ${j.status === 'completed' ? 'text-emerald-400' : j.status === 'failed' ? 'text-red-400' : 'text-yellow-400'}`}>
@@ -659,7 +788,7 @@ export default function Home() {
         </Card>
 
         <p className="text-center text-xs text-slate-600 pb-4">
-          التزامن تلقائي — صوت TTS يُضبط ليطابق مدة كل مقطع (60 ثانية)
+          نظام سرعة ذكي — TTS يُضبط حتى 1.7× والفيديو يتكيف للحفاظ على التزامن الكامل
         </p>
       </div>
     </div>
