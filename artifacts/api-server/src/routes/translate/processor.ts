@@ -23,7 +23,16 @@ for (const p of [venvBinPath, pythonLibsPath]) {
   }
 }
 
+// How many seconds of audio/video to download per segment (includes 1s overlap)
 const SEGMENT_DURATION = 60;
+
+// How far the video advances before switching to the next segment.
+// 1 second shorter than SEGMENT_DURATION → overlapping coverage:
+//   Seg 0:   0–60s
+//   Seg 1:  59–119s
+//   Seg 2: 118–178s
+// This guarantees speech near the segment boundary is captured in the NEXT segment's transcript.
+const SEGMENT_STRIDE = 59;
 
 // ── Smart Speed Constants ──────────────────────────────────────────────────
 const MIN_ATEMPO = 1.0;
@@ -357,12 +366,14 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
     //     video_rate = SEGMENT_DURATION / audio.duration   (always keeps A/V in sync)
 
     const naturalDuration = await getAudioDuration(naturalPath);
-    const requiredSpeed   = naturalDuration / SEGMENT_DURATION;
+    // Use SEGMENT_STRIDE (59s) as the reference — TTS must fit within the stride window,
+    // not the full 60s download, because the frontend transitions at stride boundaries.
+    const requiredSpeed   = naturalDuration / SEGMENT_STRIDE;
     const ttsSpeed        = Math.min(Math.max(requiredSpeed, MIN_ATEMPO), MAX_ATEMPO);
     const videoSlowdown   = requiredSpeed > MAX_ATEMPO ? requiredSpeed / MAX_ATEMPO : 1.0;
 
     logger.info(
-      { jobId, naturalDuration, requiredSpeed: requiredSpeed.toFixed(3), ttsSpeed: ttsSpeed.toFixed(3), videoSlowdown: videoSlowdown.toFixed(3) },
+      { jobId, naturalDuration, stride: SEGMENT_STRIDE, requiredSpeed: requiredSpeed.toFixed(3), ttsSpeed: ttsSpeed.toFixed(3), videoSlowdown: videoSlowdown.toFixed(3) },
       "Smart speed calculated"
     );
 

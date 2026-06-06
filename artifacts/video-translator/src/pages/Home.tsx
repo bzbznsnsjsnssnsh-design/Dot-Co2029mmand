@@ -20,7 +20,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 
-const SEGMENT = 60;
+const SEGMENT_STRIDE = 59;  // video advances 59s before switching to the next segment
+const SEGMENT_WINDOW = 60;  // each TTS covers 60s of content (1s overlap with next)
 const POLL_MS = 800;
 const MAX_RETRIES = 2;
 
@@ -60,7 +61,7 @@ function fmt(s: number) {
   return `${m}:${String(ss).padStart(2, '0')}`;
 }
 
-function segLabel(k: number) { return `${fmt(k)} – ${fmt(k + SEGMENT)}`; }
+function segLabel(k: number) { return `${fmt(k)} – ${fmt(k + SEGMENT_WINDOW)}`; }
 
 async function postProcess(videoUrl: string, startTime: number, voice: string, translationEngine: TranslationEngine, forceAudioExtraction: boolean) {
   const r = await fetch('/api/translate/process', {
@@ -219,7 +220,7 @@ export default function Home() {
     }
   }, [url, selectedVoice, selectedEngine, forceAudioExtraction, pollJob, syncJobs]);
 
-  // ── Smart sync: sets video rate so it covers exactly SEGMENT seconds
+  // ── Smart sync: sets video rate so it covers exactly SEGMENT_STRIDE seconds
   //   while audio plays at 1× (TTS was pre-processed to correct speed on backend)
   const applySyncRates = useCallback((audio: HTMLAudioElement) => {
     if (!audio.duration || audio.duration <= 0) return;
@@ -228,10 +229,10 @@ export default function Home() {
     audio.playbackRate = 1.0;
 
     // Video rate = how much video content must advance per real second of audio
-    // = SEGMENT / audio.duration
-    // e.g. if audio is 70.6s and segment is 60s → videoRate ≈ 0.85 (video slows)
-    // e.g. if audio is 58s and segment is 60s  → videoRate ≈ 1.03 (video speeds slightly)
-    const rawRate = SEGMENT / audio.duration;
+    // = SEGMENT_STRIDE / audio.duration
+    // e.g. if audio is 71s and stride is 59s → videoRate ≈ 0.83 (video slows)
+    // e.g. if audio is 55s and stride is 59s → videoRate ≈ 1.07 (video speeds slightly)
+    const rawRate = SEGMENT_STRIDE / audio.duration;
     // Clamp to YouTube-safe range [0.25, 2.0]
     const videoRate = Math.min(Math.max(rawRate, 0.25), 2.0);
     if (ytRef.current) ytRef.current.setPlaybackRate(videoRate);
@@ -239,7 +240,7 @@ export default function Home() {
 
   // ── Preload next segment into the standby audio slot ───────────────────
   const preloadNextIntoStandby = useCallback((currentSeg: number) => {
-    const nextSeg = currentSeg + SEGMENT;
+    const nextSeg = currentSeg + SEGMENT_STRIDE;
     const nextJob = jobsRef.current.get(nextSeg);
     if (!nextJob || nextJob.status !== 'completed' || !nextJob.audioUrl) return;
 
@@ -267,7 +268,7 @@ export default function Home() {
     if (!job.audioUrl) return;
     if (playingSegRef.current === seg || finishedSegRef.current === seg) return;
 
-    const nextSeg = seg + SEGMENT;
+    const nextSeg = seg + SEGMENT_STRIDE;
 
     // Check if this URL is already pre-loaded in the standby slot
     const standby = getStandbyAudio();
@@ -342,7 +343,7 @@ export default function Home() {
 
         // Re-attach onended through main loop on next tick
         // The main loop calls playAudioForSeg which re-guards via playingSegRef
-        // So we need the loop to pick up the completed state for nextSeg+SEGMENT
+        // So we need the loop to pick up the completed state for nextSeg+SEGMENT_STRIDE
         // Mark finishedSegRef only when THAT audio ends — handled by the guard
       } else {
         // Fallback: regular play (small gap possible if not preloaded)
@@ -366,7 +367,7 @@ export default function Home() {
   const seekToSegment = (offset: number) => {
     if (!ytRef.current) return;
     const currentTime = ytRef.current.getCurrentTime();
-    const newTime = Math.max(0, Math.floor(currentTime / SEGMENT) * SEGMENT + (offset * SEGMENT));
+    const newTime = Math.max(0, Math.floor(currentTime / SEGMENT_STRIDE) * SEGMENT_STRIDE + (offset * SEGMENT_STRIDE));
     playingSegRef.current = -1; finishedSegRef.current = -1;
     standbyUrlRef.current = ''; standbyReadyRef.current = false;
     getActiveAudio()?.pause();
@@ -386,7 +387,7 @@ export default function Home() {
     const runLoop = async () => {
       while (!stopRequestedRef.current) {
         const currentTime = ytRef.current?.getCurrentTime() ?? 0;
-        const seg = Math.floor(currentTime / SEGMENT) * SEGMENT;
+        const seg = Math.floor(currentTime / SEGMENT_STRIDE) * SEGMENT_STRIDE;
         if (seg !== activeSegRef.current) { activeSegRef.current = seg; setActiveSeg(seg); setProcessingProgress(''); }
 
         const currentJob = jobsRef.current.get(seg);
@@ -398,8 +399,8 @@ export default function Home() {
         }
 
         // Prefetch 2 segments ahead for faster availability
-        const nextSeg1 = seg + SEGMENT;
-        const nextSeg2 = seg + SEGMENT * 2;
+        const nextSeg1 = seg + SEGMENT_STRIDE;
+        const nextSeg2 = seg + SEGMENT_STRIDE * 2;
         if (nextSeg1 < dur && !kickCountRef.current.has(nextSeg1)) startSegJob(nextSeg1);
         if (nextSeg2 < dur && !kickCountRef.current.has(nextSeg2)) startSegJob(nextSeg2);
 
