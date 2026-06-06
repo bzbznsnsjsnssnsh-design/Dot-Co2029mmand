@@ -13,7 +13,6 @@ import { readdirSync } from "fs";
 
 const execFileAsync = promisify(execFile);
 
-// Ensure venv and pythonlibs paths are in PATH for edge-tts
 const workspaceRoot = "/home/runner/workspace";
 const venvBinPath = join(workspaceRoot, ".venv", "bin");
 const pythonLibsPath = join(workspaceRoot, ".pythonlibs", "bin");
@@ -25,8 +24,6 @@ for (const p of [venvBinPath, pythonLibsPath]) {
 }
 
 const SEGMENT_DURATION = 60;
-const MIN_ATEMPO = 1.0;
-const MAX_ATEMPO = 1.8;
 
 const audioJobMap = new Map<string, string>();
 const lastTranslationByUrl = new Map<string, string>();
@@ -78,8 +75,6 @@ function cleanYouTubeUrl(url: string): string {
   }
 }
 
-// ─── YouTube Captions ────────────────────────────────────────────────────────
-
 function parseVTTTime(ts: string): number {
   const parts = ts.split(":");
   if (parts.length === 2) {
@@ -123,7 +118,6 @@ async function getYouTubeCaptions(
   const outputTemplate = join(tmpDir, "caps");
 
   try {
-    // Try auto-generated English captions first
     const langCandidates = ["en", "en-US", "en-GB"];
     for (const lang of langCandidates) {
       try {
@@ -140,7 +134,6 @@ async function getYouTubeCaptions(
           videoUrl,
         ], { timeout: 30_000 });
 
-        // Find any downloaded VTT file
         let vttPath = "";
         try {
           const files = readdirSync(tmpDir);
@@ -157,7 +150,6 @@ async function getYouTubeCaptions(
       } catch { /* try next lang */ }
     }
   } catch { /* ignore */ } finally {
-    // cleanup tmpDir
     try {
       const files = readdirSync(tmpDir);
       for (const f of files) await unlink(join(tmpDir, f)).catch(() => {});
@@ -165,8 +157,6 @@ async function getYouTubeCaptions(
   }
   return null;
 }
-
-// ─── Audio Download ───────────────────────────────────────────────────────────
 
 async function downloadAudioSegment(
   videoUrl: string,
@@ -219,8 +209,6 @@ async function downloadAudioSegment(
   ], { timeout: 120_000 });
 }
 
-// ─── Transcription ────────────────────────────────────────────────────────────
-
 const TRANSCRIBE_SCRIPT = join(process.cwd(), "transcribe.py");
 
 async function transcribeWithWhisper(audioPath: string): Promise<string> {
@@ -235,8 +223,6 @@ async function transcribeWithWhisper(audioPath: string): Promise<string> {
   if (!result.text) throw new Error("نتيجة فارغة من التعرف على الكلام");
   return result.text;
 }
-
-// ─── Translation ──────────────────────────────────────────────────────────────
 
 async function translateWithGoogle(text: string): Promise<string> {
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q=${encodeURIComponent(text)}`;
@@ -267,37 +253,8 @@ async function translateWithPollinations(text: string): Promise<string> {
   return result.trim();
 }
 
-
-async function applyAtempo(audioPath: string, rate: number): Promise<void> {
-  const tmpPath = audioPath + ".tempo.mp3";
-  // ffmpeg atempo supports 0.5–2.0 per filter; chain for higher rates
-  const filters: string[] = [];
-  let rem = rate;
-  while (rem > 1.001) {
-    const f = Math.min(rem, 2.0);
-    filters.push(`atempo=${f.toFixed(4)}`);
-    rem /= f;
-  }
-  const { rename } = await import("fs/promises");
-  await execFileAsync("ffmpeg", [
-    "-i", audioPath,
-    "-filter:a", filters.join(","),
-    "-c:a", "libmp3lame", "-q:a", "4",
-    "-y", tmpPath,
-  ], { timeout: 30_000 });
-  await rename(tmpPath, audioPath);
-}
-
-function calcSuggestedRate(ttsDuration: number, originalDuration: number): number {
-  if (originalDuration <= 0 || ttsDuration <= 0) return 1.0;
-  // This is the rate at which the audio should play to match the original video duration
-  return Math.round(Math.min(Math.max(ttsDuration / originalDuration, 1.0), 20.0) * 100) / 100;
-}
-
-// ─── Main Processing ──────────────────────────────────────────────────────────
-
 export async function processVideoSegment(options: ProcessOptions): Promise<void> {
-  const { jobId, videoUrl, startTime, voice, translationEngine = "openai", forceAudioExtraction = false } = options;
+  const { jobId, videoUrl, startTime, voice, forceAudioExtraction = false } = options;
 
   let audioInputPath = "";
   let audioOutputPath = "";
@@ -311,19 +268,14 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
     audioInputPath = join(tmpDir, `${jobId}-input.mp3`);
     audioOutputPath = join(tmpDir, `${jobId}-output.mp3`);
 
-    const engineLabel =
-      translationEngine === "google" ? "Google Translate" :
-      translationEngine === "pollinations" ? "Pollinations AI" : "OpenAI GPT";
-
     updateJob(jobId, { status: "processing", progress: "⬇️ تنزيل الصوت من يوتيوب..." });
-    logger.info({ jobId, startTime, translationEngine }, "Starting video processing");
+    logger.info({ jobId, startTime }, "Starting video processing");
 
     // ── Step 1: Get transcript ─────────────────────────────────────────────
 
     let transcript = "";
 
     if (!forceAudioExtraction) {
-      // Try YouTube captions first (free, fast)
       updateJob(jobId, { progress: "📝 محاولة ترجمات يوتيوب التلقائية..." });
       transcript = await getYouTubeCaptions(safeUrl, startTime, cookiesArgs) ?? "";
       if (transcript) {
@@ -331,10 +283,7 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
       }
     }
 
-    let originalDuration = SEGMENT_DURATION;
-
     if (!transcript) {
-      // Download audio and transcribe with AI
       const extractMsg = forceAudioExtraction
         ? "⬇️ تنزيل الصوت من الفيديو..."
         : "⬇️ تنزيل الصوت (لم تُوجد ترجمات تلقائية)...";
@@ -345,13 +294,10 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
         throw new Error("فشل تنزيل الصوت");
       }
 
-      originalDuration = await getAudioDuration(audioInputPath);
-
       updateJob(jobId, { progress: "🎙️ تحويل الصوت إلى نص بالذكاء الاصطناعي..." });
       logger.info({ jobId, forceAudioExtraction }, "Transcribing audio with AI");
       transcript = await transcribeWithWhisper(audioInputPath);
     }
-    // If captions were found, skip audio download — use SEGMENT_DURATION as estimate
 
     if (!transcript || transcript.trim().length < 3) {
       throw new Error("لم يتم اكتشاف كلام في هذا المقطع");
@@ -359,66 +305,40 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
     // ── Step 2: Translate ──────────────────────────────────────────────────
 
-    updateJob(jobId, { transcript, progress: `🌍 ترجمة النص إلى العربية (${engineLabel})...` });
+    updateJob(jobId, { transcript, progress: "🌍 ترجمة النص إلى العربية..." });
     logger.info({ jobId, transcript: transcript.slice(0, 100) }, "Translating");
 
-    updateJob(jobId, { progress: "🌍 ترجمة النص باستخدام Gemini AI..." });
     const prevTranslation = lastTranslationByUrl.get(safeUrl) ?? "";
     const translation = await translateWithGemini(transcript, prevTranslation);
     lastTranslationByUrl.set(safeUrl, translation.slice(-300));
 
     if (!translation.trim()) throw new Error("فشلت الترجمة: نتيجة فارغة");
 
-    // ── Step 3: Text-to-Speech ─────────────────────────────────────────────
+    // ── Step 3: Text-to-Speech at natural rate ─────────────────────────────
+    // No speed pre-adjustment — the frontend will auto-sync using audio.duration / SEGMENT
 
     updateJob(jobId, { translation, progress: "🔊 توليد الصوت العربي..." });
-    logger.info({ jobId }, "Generating Arabic TTS");
+    logger.info({ jobId }, "Generating Arabic TTS at natural rate");
 
-    // Pre-estimate target rate using Arabic char count (~4.5 chars/sec at 1.0x)
-    // This lets us synthesize directly at the right speed, skipping atempo in most cases
-    const ARABIC_CHARS_PER_SEC = 4.5;
-    const estimatedBaseDuration = translation.length / ARABIC_CHARS_PER_SEC;
-    const uncappedRate = estimatedBaseDuration / originalDuration;
-
-    let preRate = Math.max(uncappedRate, MIN_ATEMPO);
-    let videoSlowdown = 1.0;
-    if (preRate > MAX_ATEMPO) {
-      videoSlowdown = preRate / MAX_ATEMPO;
-      preRate = MAX_ATEMPO;
-    }
-    preRate = Math.round(preRate * 100) / 100;
-
-    // Synthesize directly at pre-estimated rate — no atempo needed in most cases
-    await synthesizeEdgeTTS(translation, voice, preRate, audioOutputPath);
+    await synthesizeEdgeTTS(translation, voice, 1.0, audioOutputPath);
 
     if (!existsSync(audioOutputPath)) {
       throw new Error("فشل توليد الصوت");
     }
 
-    // Measure actual duration; apply small correction only if estimate was off
-    const actualDuration = await getAudioDuration(audioOutputPath);
-    let correctionFactor = calcSuggestedRate(actualDuration, originalDuration);
-
-    const maxCorrection = MAX_ATEMPO / preRate;
-    if (correctionFactor > maxCorrection) {
-      videoSlowdown = Math.max(videoSlowdown, (correctionFactor * preRate) / MAX_ATEMPO);
-      correctionFactor = maxCorrection;
-    }
-
-    if (correctionFactor > 1.02) {
-      await applyAtempo(audioOutputPath, correctionFactor);
-    }
-
-    const finalRate = Math.round(preRate * correctionFactor * 100) / 100;
+    // Measure actual TTS duration and return it so frontend can sync
+    const ttsDuration = await getAudioDuration(audioOutputPath);
 
     audioJobMap.set(jobId, audioOutputPath);
     updateJob(jobId, {
       status: "completed",
       progress: "✅ اكتمل! جاهز للتشغيل",
-      suggestedRate: finalRate,
-      videoSlowdown,
+      // suggestedRate is now used by frontend as: audio.duration / SEGMENT (auto-measured)
+      // We pass ttsDuration so the status response has it for debugging
+      suggestedRate: ttsDuration / SEGMENT_DURATION,
+      videoSlowdown: 1.0,
     });
-    logger.info({ jobId, actualDuration, originalDuration, preRate, finalRate }, "Processing complete");
+    logger.info({ jobId, ttsDuration, segment: SEGMENT_DURATION }, "Processing complete");
 
   } catch (err: any) {
     const msg = err?.message || "خطأ غير معروف";

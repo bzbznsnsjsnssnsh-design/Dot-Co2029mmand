@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import YouTube from 'react-youtube';
-import { Play, Square, Youtube, Volume2, Loader2, CheckCircle2, Cookie, ChevronDown, ChevronUp, Trash2, Globe, Gauge, ChevronLeft, ChevronRight, ShieldCheck, ShieldX, ShieldAlert } from 'lucide-react';
+import { Play, Square, Youtube, Volume2, Loader2, Cookie, ChevronDown, ChevronUp, Trash2, Globe, ChevronLeft, ChevronRight, ShieldCheck, ShieldX, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 import { useToast } from '@/hooks/use-toast';
@@ -12,7 +12,6 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
-import { Slider } from '@/components/ui/slider';
 import {
   Select,
   SelectContent,
@@ -143,7 +142,6 @@ export default function Home() {
   const [selectedEngine] = useState<TranslationEngine>('openai');
   const [hasStarted, setHasStarted] = useState(false);
   const [isWaitingForProcess, setIsWaitingForProcess] = useState(false);
-  const [manualSpeed, setManualSpeed] = useState<number>(1.0);
   const [forceAudioExtraction, setForceAudioExtraction] = useState(false);
   const [currentSentence, setCurrentSentence] = useState('');
 
@@ -166,10 +164,6 @@ export default function Home() {
       setSelectedVoice(modelsData.voices[0].id);
     }
   }, [modelsData, selectedVoice]);
-
-  useEffect(() => {
-    if (audioRef.current) audioRef.current.playbackRate = manualSpeed;
-  }, [manualSpeed]);
 
   const syncJobs = useCallback(() => setJobs(new Map(jobsRef.current)), []);
 
@@ -210,15 +204,23 @@ export default function Home() {
     }
   }, [url, selectedVoice, selectedEngine, forceAudioExtraction, pollJob, syncJobs]);
 
+  // Auto-sync: sets audio playback rate so TTS duration = segment duration
+  const applyAutoSync = useCallback((audio: HTMLAudioElement) => {
+    if (!audio.duration || audio.duration <= 0) return;
+    const rate = audio.duration / SEGMENT;
+    // Clamp to browser-safe range (0.25–4.0)
+    const clamped = Math.min(Math.max(rate, 0.25), 4.0);
+    audio.playbackRate = clamped;
+  }, []);
+
   const playAudioForSeg = useCallback((seg: number, job: SegJob) => {
     if (!audioRef.current || !job.audioUrl) return;
     if (playingSegRef.current === seg || finishedSegRef.current === seg) return;
     playingSegRef.current = seg;
     const audio = audioRef.current;
-    audio.playbackRate = manualSpeed;
     setCurrentSentence(job.translation || '');
 
-    // Pre-buffer next segment audio to eliminate gap on transition
+    // Pre-buffer next segment
     const nextSeg = seg + SEGMENT;
     const nextJob = jobsRef.current.get(nextSeg);
     if (nextJob?.status === 'completed' && nextJob.audioUrl) {
@@ -227,11 +229,14 @@ export default function Home() {
       preload.load();
     }
 
+    audio.onloadedmetadata = () => {
+      applyAutoSync(audio);
+    };
+
     audio.onended = () => {
       finishedSegRef.current = seg;
       setCurrentSentence('');
       if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
-      // Immediately trigger next segment without waiting for the poll loop
       if (isRunningRef.current) {
         const next = jobsRef.current.get(seg + SEGMENT);
         if (next?.status === 'completed' && next.audioUrl) {
@@ -241,12 +246,9 @@ export default function Home() {
               playingSegRef.current = -1;
               const nextAudio = audioRef.current;
               if (!nextAudio) return;
-              nextAudio.playbackRate = manualSpeed;
               setCurrentSentence(latest.translation || '');
-              if (ytRef.current && latest.videoSlowdown && latest.videoSlowdown > 1.0) {
-                ytRef.current.setPlaybackRate(Math.max(0.25, 1.0 / latest.videoSlowdown));
-              } else if (ytRef.current) { ytRef.current.setPlaybackRate(1.0); }
               playingSegRef.current = seg + SEGMENT;
+              nextAudio.onloadedmetadata = () => applyAutoSync(nextAudio);
               nextAudio.src = latest.audioUrl;
               nextAudio.play().catch(() => {});
             }
@@ -255,12 +257,12 @@ export default function Home() {
       }
     };
 
-    if (ytRef.current && job.videoSlowdown && job.videoSlowdown > 1.0) {
-      ytRef.current.setPlaybackRate(Math.max(0.25, 1.0 / job.videoSlowdown));
-    } else if (ytRef.current) { ytRef.current.setPlaybackRate(1.0); }
+    // Always keep video at 1.0 — sync is handled purely by audio.playbackRate
+    if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
     audio.src = job.audioUrl;
+    audio.load();
     audio.play().catch(() => {});
-  }, [manualSpeed]);
+  }, [applyAutoSync]);
 
   const seekToSegment = (offset: number) => {
     if (!ytRef.current) return;
@@ -317,7 +319,6 @@ export default function Home() {
     activeSegRef.current = -1; setActiveSeg(-1);
   }, []);
 
-  // Auto-save cookies when pasted
   const handleCookieChange = (text: string) => {
     setCookieText(text);
     setGeminiValidation(null);
@@ -332,7 +333,6 @@ export default function Home() {
         if (result.status) setCookieStatus(result.status);
         setCookieText('');
         toast({ title: 'تم حفظ الكوكيز ✅' });
-        // Auto-validate Gemini
         setGeminiChecking(true);
         const validation = await validateCookies();
         setGeminiChecking(false);
@@ -497,21 +497,6 @@ export default function Home() {
                 </motion.div>
               )}
             </AnimatePresence>
-
-            {isRunning && (
-              <div className="px-4 py-3 bg-slate-900/80 border-t border-slate-800/50">
-                <div className="flex items-center gap-3">
-                  <div className="flex items-center gap-1.5 text-xs text-slate-400 shrink-0">
-                    <Gauge className="w-3.5 h-3.5" /><span>سرعة الصوت</span>
-                  </div>
-                  <div className="flex-1 min-w-[80px]">
-                    <Slider value={[manualSpeed]} min={1.0} max={20.0} step={0.1}
-                      onValueChange={([v]) => setManualSpeed(Math.round(v * 10) / 10)} className="w-full" />
-                  </div>
-                  <span className="text-xs font-mono text-violet-400 w-12 text-left shrink-0">{manualSpeed.toFixed(1)}x</span>
-                </div>
-              </div>
-            )}
           </Card>
         )}
 
@@ -550,7 +535,9 @@ export default function Home() {
                   : 'bg-slate-800/50 border border-slate-700/30'}`}>
                   <span className="font-mono text-slate-300 text-xs">{segLabel(k)}</span>
                   <div className="flex items-center gap-2">
-                    {j.status === 'completed' && j.suggestedRate !== 1.0 && <span className="text-xs text-indigo-400">{j.suggestedRate.toFixed(2)}x</span>}
+                    {j.status === 'completed' && j.suggestedRate !== 1.0 && (
+                      <span className="text-xs text-indigo-400 font-mono">{j.suggestedRate.toFixed(2)}x</span>
+                    )}
                     {k === activeSeg && j.status === 'processing' && <Loader2 className="w-3 h-3 text-violet-400 animate-spin" />}
                     <span className={`text-xs ${j.status === 'completed' ? 'text-emerald-400' : j.status === 'failed' ? 'text-red-400' : 'text-yellow-400'}`}>
                       {j.status === 'completed' ? '✅' : j.status === 'failed' ? '❌' : '⏳'}
@@ -599,7 +586,6 @@ export default function Home() {
                     الصق كوكيز حساب Google بصيغة Netscape. يتم الحفظ والتحليل <strong className="text-slate-400">تلقائياً</strong> فور اللصق.
                   </p>
 
-                  {/* Status Details */}
                   {hasSavedCookies && cookieStatus && (
                     <div className="bg-slate-800/40 rounded-lg p-3 space-y-1.5 text-xs">
                       <div className="flex items-center justify-between text-slate-400">
@@ -630,7 +616,6 @@ export default function Home() {
                     </div>
                   )}
 
-                  {/* Textarea */}
                   <div className="relative">
                     <Textarea
                       placeholder="# Netscape HTTP Cookie File&#10;.google.com  TRUE    /       TRUE    ...&#10;&#10;الصق الكوكيز هنا — يحفظ ويحلل تلقائياً"
@@ -647,7 +632,6 @@ export default function Home() {
                     )}
                   </div>
 
-                  {/* Actions */}
                   <div className="flex gap-2 flex-wrap">
                     {hasSavedCookies && !geminiChecking && (
                       <Button size="sm" variant="outline"
@@ -668,26 +652,15 @@ export default function Home() {
                       </Button>
                     )}
                   </div>
-
                 </div>
               </motion.div>
             )}
           </AnimatePresence>
         </Card>
 
-        {/* Info */}
-        {!isValid && (
-          <Card className="bg-slate-900/30 border-slate-800/40 p-4">
-            <h3 className="text-sm font-semibold text-slate-300 mb-2">كيفية الاستخدام</h3>
-            <ol className="space-y-1 text-xs text-slate-500 list-decimal list-inside">
-              <li>افتح قسم "كوكيز Gemini" أدناه والصق كوكيز حساب Google</li>
-              <li>سيتم الحفظ والتحقق تلقائياً</li>
-              <li>أدخل رابط يوتيوب واختر الصوت العربي</li>
-              <li>اضغط "شغّل مع الترجمة العربية"</li>
-            </ol>
-          </Card>
-        )}
-
+        <p className="text-center text-xs text-slate-600 pb-4">
+          التزامن تلقائي — صوت TTS يُضبط ليطابق مدة كل مقطع (60 ثانية)
+        </p>
       </div>
     </div>
   );
