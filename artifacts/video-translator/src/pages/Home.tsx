@@ -184,10 +184,12 @@ export default function Home() {
   const syncJobs = useCallback(() => setJobs(new Map(jobsRef.current)), []);
 
   const pollJob = useCallback(async (seg: number, jobId: string) => {
+    let consecutiveErrors = 0;
     while (true) {
       await new Promise(r => setTimeout(r, POLL_MS));
       try {
         const status = await fetchStatus(jobId);
+        consecutiveErrors = 0;
         jobsRef.current.set(seg, {
           jobId, status: status.status, audioUrl: status.audioUrl,
           suggestedRate: status.suggestedRate ?? 1.0,
@@ -197,7 +199,17 @@ export default function Home() {
         syncJobs();
         if (seg === activeSegRef.current) setProcessingProgress(status.progress || '');
         if (status.status === 'completed' || status.status === 'failed') break;
-      } catch { break; }
+      } catch {
+        consecutiveErrors++;
+        if (consecutiveErrors >= 3) {
+          const current = jobsRef.current.get(seg);
+          if (current && current.status === 'processing') {
+            jobsRef.current.set(seg, { ...current, status: 'failed', progress: '❌ انقطع الاتصال بالخادم' });
+            syncJobs();
+          }
+          break;
+        }
+      }
     }
   }, [syncJobs]);
 

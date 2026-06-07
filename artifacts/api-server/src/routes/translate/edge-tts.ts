@@ -48,11 +48,64 @@ function startServer(): Promise<void> {
   return _startPromise;
 }
 
+const OPENAI_FM_VOICE_IDS = new Set([
+  "alloy", "ash", "ballad", "coral", "echo",
+  "fable", "nova", "onyx", "sage", "shimmer", "verse",
+]);
+
+/**
+ * Synthesize text — routes to openai.fm or Edge TTS based on voice ID.
+ */
+export async function synthesizeEdgeTTS(
+  text: string,
+  voice: string,
+  speed: number,
+  outputPath: string
+): Promise<void> {
+  // openai.fm voices use the /synthesize-openai endpoint
+  if (OPENAI_FM_VOICE_IDS.has(voice.toLowerCase())) {
+    return synthesizeOpenAIFM(text, voice, outputPath);
+  }
+  return synthesizeEdgeTTSVoice(text, voice, speed, outputPath);
+}
+
+/**
+ * OpenAI.fm TTS synthesis (GPT-4o mini: alloy, ash, ballad, coral, echo…)
+ */
+async function synthesizeOpenAIFM(
+  text: string,
+  voice: string,
+  outputPath: string
+): Promise<void> {
+  try {
+    if (!_serverReady) await startServer();
+
+    const res = await fetch(`${TTS_BASE}/synthesize-openai`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice: voice.toLowerCase() }),
+      signal: AbortSignal.timeout(90_000),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+      throw new Error(err.error || `OpenAI.fm TTS: ${res.status}`);
+    }
+
+    const audioBuffer = await res.arrayBuffer();
+    await writeFile(outputPath, Buffer.from(audioBuffer));
+  } catch (e: any) {
+    logger.warn({ err: e?.message }, "OpenAI.fm TTS failed");
+    _serverReady = false; _serverProc = null; _startPromise = null;
+    throw e;
+  }
+}
+
 /**
  * Synthesize text using the persistent Edge TTS server (edge_tts Python module).
  * Falls back to CLI subprocess if server fails.
  */
-export async function synthesizeEdgeTTS(
+async function synthesizeEdgeTTSVoice(
   text: string,
   voice: string,
   speed: number,
@@ -110,6 +163,19 @@ function getCLIBin(): string {
 }
 
 export const EDGE_TTS_VOICES = [
+  // ── OpenAI.fm voices (GPT-4o mini TTS) ───────────────────────────────────
+  { id: "alloy",   name: "🤖 Alloy - OpenAI (متوازن)", lang: "en-US" },
+  { id: "ash",     name: "🤖 Ash - OpenAI (واضح)", lang: "en-US" },
+  { id: "ballad",  name: "🤖 Ballad - OpenAI (موسيقي)", lang: "en-US" },
+  { id: "coral",   name: "🤖 Coral - OpenAI (ودود)", lang: "en-US" },
+  { id: "echo",    name: "🤖 Echo - OpenAI (رسمي)", lang: "en-US" },
+  { id: "fable",   name: "🤖 Fable - OpenAI (قصصي)", lang: "en-US" },
+  { id: "nova",    name: "🤖 Nova - OpenAI (نشيط)", lang: "en-US" },
+  { id: "onyx",    name: "🤖 Onyx - OpenAI (عميق)", lang: "en-US" },
+  { id: "sage",    name: "🤖 Sage - OpenAI (هادئ)", lang: "en-US" },
+  { id: "shimmer", name: "🤖 Shimmer - OpenAI (ناعم)", lang: "en-US" },
+  { id: "verse",   name: "🤖 Verse - OpenAI (معبّر)", lang: "en-US" },
+  // ── Microsoft Edge TTS voices ──────────────────────────────────────────
   { id: "fr-FR-RemyMultilingualNeural", name: "🇫🇷 Remy - متعدد اللغات", lang: "fr-FR" },
   { id: "ar-SA-HamedNeural", name: "🇸🇦 حامد - السعودية", lang: "ar-SA" },
   { id: "ar-SA-ZariyahNeural", name: "🇸🇦 ذرية - السعودية", lang: "ar-SA" },
