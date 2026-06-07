@@ -234,6 +234,7 @@ export default function Home() {
 
   // ── Smart sync: sets video rate so it covers exactly SEGMENT_STRIDE seconds
   //   while audio plays at 1× (TTS was pre-processed to correct speed on backend)
+  //   Also seeks audio to match the video's current position within the segment.
   const applySyncRates = useCallback((audio: HTMLAudioElement) => {
     if (!audio.duration || audio.duration <= 0) return;
 
@@ -248,6 +249,44 @@ export default function Home() {
     // Clamp to YouTube-safe range [0.25, 2.0]
     const videoRate = Math.min(Math.max(rawRate, 0.25), 2.0);
     if (ytRef.current) ytRef.current.setPlaybackRate(videoRate);
+
+    // ── Initial seek: align audio to video position within the segment ──
+    // If the video is already N seconds into the segment (e.g. it played while
+    // the job was processing, or there was a small delay at segment transitions),
+    // seek the audio forward so both start at the same content moment.
+    const seg = playingSegRef.current;
+    if (seg >= 0 && ytRef.current) {
+      const videoPos = ytRef.current.getCurrentTime() ?? 0;
+      const videoOffsetInSeg = Math.max(0, videoPos - seg);
+      if (videoOffsetInSeg > 1.0) {
+        const seekPos = Math.min(
+          (videoOffsetInSeg / SEGMENT_STRIDE) * audio.duration,
+          audio.duration - 0.3
+        );
+        audio.currentTime = seekPos;
+      }
+    }
+  }, []);
+
+  // ── Drift correction: re-aligns audio if it has drifted from the video ──
+  // Called periodically from the main loop. Corrects drift > 2 seconds.
+  const syncAudioToVideo = useCallback(() => {
+    const audioEl = getActiveAudio();
+    if (!audioEl || audioEl.paused || audioEl.ended || !audioEl.duration || audioEl.duration <= 0) return;
+
+    const seg = playingSegRef.current;
+    if (seg < 0 || !ytRef.current) return;
+
+    const videoPos = ytRef.current.getCurrentTime() ?? 0;
+    const videoOffsetInSeg = Math.max(0, videoPos - seg);
+    const expectedAudioPos = (videoOffsetInSeg / SEGMENT_STRIDE) * audioEl.duration;
+
+    if (expectedAudioPos >= audioEl.duration - 0.3) return; // near end — don't seek
+
+    const drift = Math.abs(audioEl.currentTime - expectedAudioPos);
+    if (drift > 2.0) {
+      audioEl.currentTime = expectedAudioPos;
+    }
   }, []);
 
   // ── Preload next segment into the standby audio slot ───────────────────
@@ -397,6 +436,7 @@ export default function Home() {
     const dur = ytRef.current.getDuration() || duration;
 
     const runLoop = async () => {
+      let lastSyncCheckMs = 0;
       while (!stopRequestedRef.current) {
         const currentTime = ytRef.current?.getCurrentTime() ?? 0;
         const seg = Math.floor(currentTime / SEGMENT_STRIDE) * SEGMENT_STRIDE;
@@ -431,12 +471,20 @@ export default function Home() {
           if (count > MAX_RETRIES && waitingRef.current) { waitingRef.current = false; setIsWaitingForProcess(false); ytRef.current?.playVideo(); }
         }
 
+        // ── Periodic drift correction every 2 s ─────────────────────────
+        // Re-checks audio vs video alignment and corrects if > 2 s off.
+        const nowMs = Date.now();
+        if (nowMs - lastSyncCheckMs > 2000 && !waitingRef.current) {
+          lastSyncCheckMs = nowMs;
+          syncAudioToVideo();
+        }
+
         await new Promise(r => setTimeout(r, 100));
       }
       isRunningRef.current = false; setIsRunning(false); setIsWaitingForProcess(false); waitingRef.current = false;
     };
     runLoop();
-  }, [isValid, selectedVoice, url, duration, syncJobs, startSegJob, playAudioForSeg, preloadNextIntoStandby]);
+  }, [isValid, selectedVoice, url, duration, syncJobs, startSegJob, playAudioForSeg, preloadNextIntoStandby, syncAudioToVideo]);
 
   const stopTranslation = useCallback(() => {
     stopRequestedRef.current = true; isRunningRef.current = false; waitingRef.current = false;
