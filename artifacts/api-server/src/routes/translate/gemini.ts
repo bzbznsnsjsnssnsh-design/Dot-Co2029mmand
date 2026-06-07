@@ -53,6 +53,30 @@ export async function reloadGeminiServer(): Promise<void> {
   } catch { /* ignore reload errors */ }
 }
 
+/**
+ * Use Gemini to directly transcribe a YouTube video segment.
+ * Bypasses yt-dlp entirely — Gemini accesses the video natively.
+ */
+export async function getTranscriptWithGemini(
+  videoUrl: string,
+  startTime: number,
+  duration: number,
+): Promise<string> {
+  if (!_serverReady) await startServer();
+
+  const res = await fetch(`${BASE}/transcript`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: videoUrl, start: startTime, duration }),
+    signal: AbortSignal.timeout(120_000),
+  });
+
+  const data = await res.json() as { transcript?: string; empty?: boolean; error?: string };
+  if (data.error) throw new Error(data.error);
+  if (data.empty) return "";
+  return data.transcript ?? "";
+}
+
 export async function translateWithGemini(text: string, context?: string): Promise<string> {
   if (!_serverReady) await startServer();
 

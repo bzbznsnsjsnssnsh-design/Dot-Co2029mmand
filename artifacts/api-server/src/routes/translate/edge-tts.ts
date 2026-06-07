@@ -69,8 +69,12 @@ export async function synthesizeEdgeTTS(
   return synthesizeEdgeTTSVoice(text, voice, speed, outputPath);
 }
 
+// Fallback Edge TTS voice when openai.fm is blocked (e.g. rate-limited from cloud IPs)
+const OPENAI_FM_FALLBACK_VOICE = "ar-SA-HamedNeural";
+
 /**
  * OpenAI.fm TTS synthesis (GPT-4o mini: alloy, ash, ballad, coral, echo…)
+ * Falls back to an Arabic Edge TTS voice if openai.fm is blocked (429/502).
  */
 async function synthesizeOpenAIFM(
   text: string,
@@ -87,17 +91,27 @@ async function synthesizeOpenAIFM(
       signal: AbortSignal.timeout(90_000),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
-      throw new Error(err.error || `OpenAI.fm TTS: ${res.status}`);
+    if (res.ok) {
+      const audioBuffer = await res.arrayBuffer();
+      await writeFile(outputPath, Buffer.from(audioBuffer));
+      return;
     }
 
-    const audioBuffer = await res.arrayBuffer();
-    await writeFile(outputPath, Buffer.from(audioBuffer));
+    const status = res.status;
+    const err = await res.json().catch(() => ({ error: `HTTP ${status}` })) as { error?: string };
+
+    // 429 = rate limited / blocked from this IP, 502 = upstream blocked
+    // Fall back silently to Edge TTS so the pipeline never breaks
+    if (status === 429 || status === 502) {
+      logger.warn({ voice, status }, "openai.fm blocked/rate-limited — falling back to Edge TTS");
+      return synthesizeEdgeTTSVoice(text, OPENAI_FM_FALLBACK_VOICE, 1.0, outputPath);
+    }
+
+    throw new Error(err.error || `OpenAI.fm TTS: ${status}`);
   } catch (e: any) {
-    logger.warn({ err: e?.message }, "OpenAI.fm TTS failed");
-    _serverReady = false; _serverProc = null; _startPromise = null;
-    throw e;
+    // Network error — fall back to Edge TTS
+    logger.warn({ err: e?.message }, "OpenAI.fm TTS failed — falling back to Edge TTS");
+    return synthesizeEdgeTTSVoice(text, OPENAI_FM_FALLBACK_VOICE, 1.0, outputPath);
   }
 }
 

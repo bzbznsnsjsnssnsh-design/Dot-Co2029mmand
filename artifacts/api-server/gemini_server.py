@@ -92,6 +92,50 @@ def clean_response(text: str) -> str:
     return result
 
 
+async def handle_transcript(request: web.Request) -> web.Response:
+    """Extract transcript from a YouTube video URL for a given time range using Gemini."""
+    try:
+        data = await request.json()
+        video_url = (data.get("url") or "").strip()
+        start_time = int(data.get("start", 0))
+        duration = int(data.get("duration", 60))
+
+        if not video_url:
+            return web.json_response({"error": "URL مطلوب"}, status=400)
+
+        client = await get_client()
+
+        start_m = start_time // 60
+        start_s = start_time % 60
+        end_time = start_time + duration
+        end_m = end_time // 60
+        end_s = end_time % 60
+        time_range = f"{start_m:02d}:{start_s:02d} to {end_m:02d}:{end_s:02d}"
+
+        prompt = (
+            f"Watch this YouTube video: {video_url}\n\n"
+            f"Transcribe ONLY the spoken words from {time_range} (mm:ss format).\n\n"
+            "Rules:\n"
+            "- Output ONLY the spoken text, nothing else\n"
+            "- No timestamps, no speaker labels, no section headers\n"
+            "- No preamble, no explanation, no markdown\n"
+            "- Just the exact words spoken during that time range\n"
+            "- If there is no speech in that range, output exactly: [no speech]\n"
+        )
+
+        response = await client.generate_content(prompt)
+        text = (response.text or "").strip()
+
+        if not text or "[no speech]" in text.lower():
+            return web.json_response({"transcript": "", "empty": True})
+
+        # Clean any Gemini preamble from the transcript response
+        cleaned = clean_response(text)
+        return web.json_response({"transcript": cleaned or text})
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
 async def handle_translate(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -268,6 +312,7 @@ async def handle_health(request: web.Request) -> web.Response:
 
 app = web.Application()
 app.router.add_post("/translate", handle_translate)
+app.router.add_post("/transcript", handle_transcript)
 app.router.add_post("/reload", handle_reload)
 app.router.add_get("/health", handle_health)
 

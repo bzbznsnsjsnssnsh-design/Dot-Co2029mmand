@@ -8,7 +8,7 @@ import { logger } from "../../lib/logger.js";
 import { updateJob } from "./jobs.js";
 import { synthesizeEdgeTTS, EDGE_TTS_VOICES } from "./edge-tts.js";
 import { hasCookies, getCookiesPath } from "./cookies.js";
-import { translateWithGemini } from "./gemini.js";
+import { translateWithGemini, getTranscriptWithGemini } from "./gemini.js";
 import { readdirSync } from "fs";
 
 const execFileAsync = promisify(execFile);
@@ -306,27 +306,54 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
     let transcript = "";
 
     if (!forceAudioExtraction) {
+      // Primary: yt-dlp auto captions
       updateJob(jobId, { progress: "📝 محاولة ترجمات يوتيوب التلقائية..." });
-      transcript = await getYouTubeCaptions(safeUrl, startTime, cookiesArgs) ?? "";
+      try {
+        transcript = await getYouTubeCaptions(safeUrl, startTime, cookiesArgs) ?? "";
+      } catch { /* fall through */ }
+
       if (transcript) {
-        logger.info({ jobId, chars: transcript.length }, "Got YouTube captions");
+        logger.info({ jobId, chars: transcript.length }, "Got YouTube captions via yt-dlp");
+      } else {
+        // Secondary: Gemini direct YouTube transcript (bypasses IP blocks)
+        updateJob(jobId, { progress: "🤖 استخراج النص عبر Gemini AI..." });
+        try {
+          transcript = await getTranscriptWithGemini(safeUrl, startTime, SEGMENT_DURATION);
+          if (transcript) {
+            logger.info({ jobId, chars: transcript.length }, "Got transcript via Gemini");
+          }
+        } catch (e: any) {
+          logger.warn({ jobId, err: e?.message }, "Gemini transcript failed, will try audio extraction");
+        }
       }
     }
 
     if (!transcript) {
       const extractMsg = forceAudioExtraction
         ? "⬇️ تنزيل الصوت من الفيديو..."
-        : "⬇️ تنزيل الصوت (لم تُوجد ترجمات تلقائية)...";
+        : "⬇️ تنزيل الصوت (لم تُوجد ترجمات)...";
       updateJob(jobId, { progress: extractMsg });
-      await downloadAudioSegment(safeUrl, startTime, audioInputPath, cookiesArgs);
 
-      if (!existsSync(audioInputPath)) {
-        throw new Error("فشل تنزيل الصوت");
+      let audioDownloaded = false;
+      try {
+        await downloadAudioSegment(safeUrl, startTime, audioInputPath, cookiesArgs);
+        audioDownloaded = existsSync(audioInputPath);
+      } catch (e: any) {
+        logger.warn({ jobId, err: e?.message }, "Audio download failed");
       }
 
-      updateJob(jobId, { progress: "🎙️ تحويل الصوت إلى نص بالذكاء الاصطناعي..." });
-      logger.info({ jobId, forceAudioExtraction }, "Transcribing audio with AI");
-      transcript = await transcribeWithWhisper(audioInputPath);
+      if (audioDownloaded) {
+        updateJob(jobId, { progress: "🎙️ تحويل الصوت إلى نص بالذكاء الاصطناعي..." });
+        logger.info({ jobId, forceAudioExtraction }, "Transcribing audio with AI");
+        transcript = await transcribeWithWhisper(audioInputPath);
+      } else {
+        // Last resort: Gemini transcript regardless of mode
+        updateJob(jobId, { progress: "🤖 استخراج النص عبر Gemini AI (بديل)..." });
+        transcript = await getTranscriptWithGemini(safeUrl, startTime, SEGMENT_DURATION);
+        if (transcript) {
+          logger.info({ jobId, chars: transcript.length }, "Got transcript via Gemini (fallback)");
+        }
+      }
     }
 
     if (!transcript || transcript.trim().length < 3) {
